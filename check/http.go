@@ -18,6 +18,9 @@ func (HTTPRequest) Name() string { return "http" }
 func (HTTPRequest) Needed(*Attempt) bool { return true }
 
 func (HTTPRequest) Run(ctx context.Context, attempt *Attempt) error {
+	if attempt.Connection == nil {
+		return errNoConnection
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, attempt.Target.String(), nil)
 	if err != nil {
 		return err
@@ -33,7 +36,11 @@ func (HTTPRequest) Run(ctx context.Context, attempt *Attempt) error {
 	if err := request.Write(connection); err != nil {
 		return err
 	}
-	response, err := http.ReadResponse(bufio.NewReader(connection), request)
+	reader := bufio.NewReader(connection)
+	response, err := http.ReadResponse(reader, request)
+	for err == nil && response.StatusCode < 200 {
+		response, err = http.ReadResponse(reader, request) // skip an interim answer, such as 103 Early Hints
+	}
 	if err != nil {
 		return err
 	}
@@ -44,3 +51,6 @@ func (HTTPRequest) Run(ctx context.Context, attempt *Attempt) error {
 	}
 	return nil
 }
+
+// errNoConnection means no TCPConnect ran before this step.
+var errNoConnection = errors.New("no connection to use")

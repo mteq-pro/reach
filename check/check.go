@@ -84,7 +84,7 @@ func (checker Checker) Check(ctx context.Context, target *url.URL) Result {
 		}
 	}
 	result.StatusCode = attempt.StatusCode
-	result.Up = result.FailedStep == ""
+	result.Up = len(result.Timings) > 0 && result.FailedStep == "" // a Checker with no steps proves nothing
 	return result
 }
 

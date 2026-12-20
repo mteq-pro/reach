@@ -59,7 +59,7 @@ func run(ctx context.Context, arguments []string, output io.Writer) error {
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
-	if flags.NArg() == 0 || *workerCount < 1 {
+	if flags.NArg() == 0 || *workerCount < 1 || *timeout <= 0 {
 		return errors.New("usage: reach [-timeout 5s] [-workers 8] [-watch 30s] [-json] url...")
 	}
 	var targets []*url.URL

@@ -51,6 +51,7 @@ func TestChecker(t *testing.T) {
 		{"skips a step that isn't needed",
 			[]Step{fakeStep{"a", true, nil}, fakeStep{"b", false, refused}, fakeStep{"c", true, nil}},
 			true, []string{"a", "c"}, ""},
+		{"no step: not up", nil, false, nil, ""},
 	}
 	target, _ := url.Parse("https://example.com")
 	for _, test := range tests {
@@ -75,6 +76,11 @@ func TestSteps(t *testing.T) {
 		writer.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer failing.Close()
+	hinting := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusEarlyHints) // an interim answer first
+		writer.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer hinting.Close()
 	silent := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
 		<-request.Context().Done() // accepts the request, never answers
 	}))
@@ -104,6 +110,7 @@ func TestSteps(t *testing.T) {
 		{"up", healthy.URL, true, []string{"tcp", "http"}, "", ""},
 		{"up over TLS", secure.URL, true, []string{"tcp", "tls", "http"}, "", ""},
 		{"server error", failing.URL, false, []string{"tcp", "http"}, "http", "500 Internal Server Error"},
+		{"early hints, then an error", hinting.URL, false, []string{"tcp", "http"}, "http", "500 Internal Server Error"},
 		{"silent server", silent.URL, false, []string{"tcp", "http"}, "http", "timed out"},
 		{"connection refused", refused, false, []string{"tcp"}, "tcp", "connect: connection refused"},
 	}
@@ -122,6 +129,30 @@ func TestSteps(t *testing.T) {
 			}
 			if result.Reason != test.wantReason {
 				t.Errorf("reason %q, want %q", result.Reason, test.wantReason)
+			}
+		})
+	}
+}
+
+// TestWrongOrder runs steps without the ones they depend on: each
+// must fail with a reason, never crash the program.
+func TestWrongOrder(t *testing.T) {
+	tests := []struct {
+		name       string
+		steps      []Step
+		wantFailed string
+		wantReason string
+	}{
+		{"no lookup before TCPConnect", []Step{TCPConnect{}, HTTPRequest{}}, "tcp", "no address to connect to"},
+		{"no connection before TLSHandshake", []Step{TLSHandshake{}, HTTPRequest{}}, "tls", "no connection to use"},
+		{"no connection before HTTPRequest", []Step{HTTPRequest{}}, "http", "no connection to use"},
+	}
+	target, _ := url.Parse("https://example.invalid")
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			result := NewChecker(test.steps...).Check(t.Context(), target)
+			if result.FailedStep != test.wantFailed || result.Reason != test.wantReason {
+				t.Errorf("failed %q (%s), want %q (%s)", result.FailedStep, result.Reason, test.wantFailed, test.wantReason)
 			}
 		})
 	}

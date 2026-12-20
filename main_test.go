@@ -27,6 +27,9 @@ func TestRun(t *testing.T) {
 	if !errors.Is(err, errDown) {
 		t.Fatalf("run returned %v, want errDown", err)
 	}
+	if err := run(t.Context(), []string{"-timeout", "0", healthy.URL}, &output); err == nil || errors.Is(err, errDown) {
+		t.Errorf("-timeout 0 returned %v, want a usage error", err)
+	}
 	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
 	if len(lines) != 2 || !strings.Contains(lines[0], `"up":true`) || !strings.Contains(lines[1], `"failed_step":"tcp"`) {
 		t.Errorf("unexpected output:\n%s", output.String())

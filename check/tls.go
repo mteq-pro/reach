@@ -19,6 +19,9 @@ func (TLSHandshake) Name() string { return "tls" }
 func (TLSHandshake) Needed(attempt *Attempt) bool { return attempt.Target.Scheme == "https" }
 
 func (handshake TLSHandshake) Run(ctx context.Context, attempt *Attempt) error {
+	if attempt.Connection == nil {
+		return errNoConnection
+	}
 	encrypted := tls.Client(attempt.Connection, &tls.Config{
 		ServerName: attempt.Target.Hostname(), // the name the certificate must carry
 		RootCAs:    handshake.TrustedCertificates,

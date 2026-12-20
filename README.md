@@ -64,7 +64,7 @@ With `-json`:
 
 ```text
 main.go         the flags, the wiring and the exit code
-round.go        checks every target in parallel, finds what changed
+round.go        checks every target concurrently, finds what changed
 target.go       turns an argument into a URL
 check/
   check.go      Step, and the Checker that runs the steps in order and times them

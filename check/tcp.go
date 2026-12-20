@@ -2,6 +2,7 @@ package check
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 )
@@ -18,6 +19,9 @@ func (TCPConnect) Run(ctx context.Context, attempt *Attempt) error {
 	addresses := attempt.Addresses
 	if address, err := netip.ParseAddr(attempt.Target.Hostname()); err == nil {
 		addresses = []netip.Addr{address} // a target given as an IP address needs no lookup
+	}
+	if len(addresses) == 0 {
+		return errors.New("no address to connect to") // no lookup ran before this step
 	}
 	port := attempt.Target.Port()
 	if port == "" {
