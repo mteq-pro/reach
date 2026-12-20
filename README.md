@@ -4,11 +4,11 @@ reach tells whether web services answer, and times the four steps of each reques
 
 ```text
 $ reach example.com go.dev nope.invalid localhost:9 https://expired.badssl.com
-15:52:23  UP    https://example.com           dns 1ms  tcp 8ms  tls 27ms  http 200 in 13ms
-15:52:23  UP    https://go.dev                dns 1ms  tcp 12ms  tls 21ms  http 200 in 137ms
-15:52:23  DOWN  https://nope.invalid          dns: no such host
-15:52:23  DOWN  https://localhost:9           tcp: connect: connection refused
-15:52:23  DOWN  https://expired.badssl.com    tls: x509: certificate has expired or is not yet valid: current time 2026-12-20T15:52:24+01:00 is after 2015-04-12T23:59:59Z
+22:42:18  UP    https://example.com           200  dns 1ms  tcp 9ms  tls 44ms  http 14ms
+22:42:18  UP    https://go.dev                200  dns 1ms  tcp 10ms  tls 32ms  http 151ms
+22:42:18  DOWN  https://nope.invalid          dns: no such host
+22:42:18  DOWN  https://localhost:9           tcp: connect: connection refused
+22:42:18  DOWN  https://expired.badssl.com    tls: x509: certificate has expired or is not yet valid: current time 2026-12-20T22:42:19+01:00 is after 2015-04-12T23:59:59Z
 ```
 
 It uses only Go's standard library.
@@ -34,13 +34,13 @@ reach [-timeout 5s] [-workers 8] [-watch 30s] [-json] url...
 
 - A URL without a scheme means https: `example.com` is `https://example.com`.
 - A 5xx answer counts as down. A 404 or a redirect counts as up, because the server answered. Redirects aren't followed.
-- Every check opens a new connection, so each step is timed rather than skipped on a reused connection.
+- Every check opens its own connection, so no step is skipped by reusing one.
 - Ctrl-C stops every check in flight.
 
 With `-json`:
 
 ```json
-{"at":"2026-12-20T19:52:07.941148918+01:00","failed":"","ms":{"dns":0,"http":16,"tcp":6,"tls":29},"reason":"","status":200,"up":true,"url":"https://example.com"}
+{"checked_at":"2026-12-20T22:42:19.04236915+01:00","failed_step":"","ms":{"dns":1,"http":14,"tcp":5,"tls":28},"reason":"","status_code":200,"up":true,"url":"https://example.com"}
 ```
 
 ## Exit codes
@@ -56,8 +56,27 @@ With `-json`:
 - One GET per check, with no retries, so one dropped packet can read as a failure.
 - It tells whether a service answers, not whether it works: a page that answers 200 with an error message counts as up.
 - DNS times often come from a local cache.
-- Behind a proxy set in `HTTPS_PROXY`, the TCP step times the connection to the proxy.
+- It connects directly, ignoring proxy settings, and speaks HTTP/1.1.
+- It tries a server's addresses one after another, so an address that never answers uses up the time limit.
 - With `-watch`, the exit code is 0 whatever is down: only the printed lines tell.
+
+## How it's built
+
+```text
+main.go         the flags, the wiring and the exit code
+round.go        checks every target in parallel, finds what changed
+target.go       turns an argument into a URL
+check/
+  check.go      Step, and the Checker that runs the steps in order and times them
+  dns.go        DNSLookup: the server's addresses from its name
+  tcp.go        TCPConnect: a connection to one of them
+  tls.go        TLSHandshake: encryption over that connection
+  http.go       HTTPRequest: a GET, and the status of the answer
+report/
+  report.go     Text for people, JSON lines for other programs
+```
+
+Each step is a type with three methods: `Name`, `Needed` and `Run`. The steps share an `Attempt`, where each one reads what the earlier ones found and adds its own part. A new kind of check, such as failing when a certificate expires within 14 days, is a new type in `check/` and one more entry in the list that `run` passes to `check.NewChecker`. The `Checker` itself doesn't change.
 
 ## Development
 
