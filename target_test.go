@@ -25,3 +25,25 @@ func TestParseTarget(t *testing.T) {
 		})
 	}
 }
+
+// FuzzParseTarget feeds ParseTarget random strings. Whatever it
+// accepts must be an http or https URL with a host, and parsing
+// that URL again must give the same URL.
+func FuzzParseTarget(f *testing.F) {
+	for _, seed := range []string{"example.com", "http://localhost:8080/health", "https://[::1]:443/"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, argument string) {
+		target, err := ParseTarget(argument)
+		if err != nil {
+			return
+		}
+		if (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" {
+			t.Fatalf("%q gave %q", argument, target)
+		}
+		again, err := ParseTarget(target.String())
+		if err != nil || again.String() != target.String() {
+			t.Fatalf("%q gave %q, which parses again as %v (%v)", argument, target, again, err)
+		}
+	})
+}
