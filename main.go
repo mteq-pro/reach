@@ -1,7 +1,7 @@
 // Command reach tells whether web services answer, and times the
 // four steps of each request: DNS, TCP, TLS and HTTP.
 //
-//	reach [-timeout 5s] url...
+//	reach [-timeout 5s] [-json] url...
 //
 // It exits with 0 when every service is up, 1 when one is down, and
 // 2 on a usage error or when stopped early.
@@ -44,11 +44,12 @@ func main() {
 func run(ctx context.Context, arguments []string, output io.Writer) error {
 	flags := flag.NewFlagSet("reach", flag.ContinueOnError)
 	timeout := flags.Duration("timeout", 5*time.Second, "time limit for each check")
+	asJSON := flags.Bool("json", false, "print JSON lines")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
 	if flags.NArg() == 0 {
-		return errors.New("usage: reach [-timeout 5s] url...")
+		return errors.New("usage: reach [-timeout 5s] [-json] url...")
 	}
 	var targets []*url.URL
 	for _, argument := range flags.Args() {
@@ -59,7 +60,10 @@ func run(ctx context.Context, arguments []string, output io.Writer) error {
 		targets = append(targets, target)
 	}
 
-	reporter := TextReporter{output}
+	var reporter Reporter = TextReporter{output}
+	if *asJSON {
+		reporter = JSONReporter{output}
+	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableKeepAlives = true // a new connection each time, so every step is measured
 	client := &http.Client{

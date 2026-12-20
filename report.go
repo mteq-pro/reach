@@ -1,10 +1,17 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 )
+
+// Reporter prints one result. reach has two: text for people, JSON
+// lines for other programs.
+type Reporter interface {
+	Report(Result) error
+}
 
 // TextReporter prints one aligned line per result.
 type TextReporter struct{ Output io.Writer }
@@ -36,4 +43,18 @@ func describe(result Result) string {
 		}
 	}
 	return strings.Join(parts, "  ")
+}
+
+// JSONReporter prints one JSON object per line.
+type JSONReporter struct{ Output io.Writer }
+
+func (reporter JSONReporter) Report(result Result) error {
+	millisecondsByStep := map[Step]int64{}
+	for _, timing := range result.Timings {
+		millisecondsByStep[timing.Step] = timing.Took.Milliseconds()
+	}
+	return json.NewEncoder(reporter.Output).Encode(map[string]any{
+		"url": result.URL, "at": result.At, "up": result.Up, "status": result.Status,
+		"ms": millisecondsByStep, "failed": result.Failed, "reason": result.Reason,
+	})
 }
