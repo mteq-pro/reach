@@ -6,7 +6,6 @@ package check
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"net"
 	"net/netip"
@@ -66,7 +65,7 @@ func NewChecker(steps ...Step) Checker {
 // and the cancellation, and every step obeys it.
 func (checker Checker) Check(ctx context.Context, target *url.URL) Result {
 	result := Result{URL: target.String(), CheckedAt: time.Now()}
-	attempt := newAttempt(target)
+	attempt := &Attempt{Target: target}
 	defer attempt.close()
 
 	for _, step := range checker.steps {
@@ -89,16 +88,6 @@ func (checker Checker) Check(ctx context.Context, target *url.URL) Result {
 	return result
 }
 
-// newAttempt starts an attempt on target. A target given as an IP
-// address already has its address, so it needs no DNS lookup.
-func newAttempt(target *url.URL) *Attempt {
-	attempt := &Attempt{Target: target}
-	if address, err := netip.ParseAddr(target.Hostname()); err == nil {
-		attempt.Addresses = []netip.Addr{address}
-	}
-	return attempt
-}
-
 // close closes the connection the steps opened, if they opened one.
 func (attempt *Attempt) close() {
 	if attempt.Connection != nil {
@@ -106,19 +95,14 @@ func (attempt *Attempt) close() {
 	}
 }
 
-// reason shortens an error to what a person needs to read.
+// reason shortens an error to what a person needs to read. Errors
+// that only one step can meet are shortened by that step.
 func reason(err error) string {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "timed out"
 	}
-	if dnsError, found := errors.AsType[*net.DNSError](err); found {
-		return dnsError.Err // "no such host"
-	}
 	if networkError, found := errors.AsType[*net.OpError](err); found {
-		return networkError.Err.Error() // "connect: connection refused"
-	}
-	if certificateError, found := errors.AsType[*tls.CertificateVerificationError](err); found {
-		return certificateError.Err.Error() // "x509: certificate has expired..."
+		return networkError.Err.Error() // "connect: connection refused", "read: connection reset by peer"
 	}
 	return err.Error()
 }
