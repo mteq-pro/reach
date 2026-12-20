@@ -1,10 +1,11 @@
 // Command reach tells whether web services answer, and times the
 // four steps of each request: DNS, TCP, TLS and HTTP.
 //
-//	reach [-timeout 5s] [-workers 8] [-json] url...
+//	reach [-timeout 5s] [-workers 8] [-watch 30s] [-json] url...
 //
 // It exits with 0 when every service is up, 1 when one is down, and
-// 2 on a usage error or when stopped early.
+// 2 on a usage error or when stopped early. With -watch, it runs
+// until Ctrl-C and exits with 0.
 package main
 
 import (
@@ -46,12 +47,13 @@ func run(ctx context.Context, arguments []string, output io.Writer) error {
 	flags := flag.NewFlagSet("reach", flag.ContinueOnError)
 	timeout := flags.Duration("timeout", 5*time.Second, "time limit for each check")
 	workerCount := flags.Int("workers", 8, "checks running at the same time")
+	watchInterval := flags.Duration("watch", 0, "check again at this interval and print only changes")
 	asJSON := flags.Bool("json", false, "print JSON lines")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
 	if flags.NArg() == 0 || *workerCount < 1 {
-		return errors.New("usage: reach [-timeout 5s] [-workers 8] [-json] url...")
+		return errors.New("usage: reach [-timeout 5s] [-workers 8] [-watch 30s] [-json] url...")
 	}
 	var targets []*url.URL
 	for _, argument := range flags.Args() {
@@ -75,21 +77,42 @@ func run(ctx context.Context, arguments []string, output io.Writer) error {
 		},
 	}
 
-	results := checkAll(ctx, client, targets, *workerCount, *timeout)
-	if ctx.Err() != nil { // Ctrl-C during the round
-		return ctx.Err()
-	}
-	for _, result := range results {
-		if err := reporter.Report(result); err != nil {
-			return err
+	wasUp := map[string]bool{} // each URL's state in the last round
+	for {
+		results := checkAll(ctx, client, targets, *workerCount, *timeout)
+		if ctx.Err() != nil { // Ctrl-C during the round
+			if *watchInterval > 0 {
+				return nil // that's how -watch ends
+			}
+			return ctx.Err()
+		}
+		toReport := results
+		if *watchInterval > 0 {
+			toReport = changes(wasUp, results)
+		}
+		for _, result := range toReport {
+			if err := reporter.Report(result); err != nil {
+				return err
+			}
+		}
+		for _, result := range results {
+			wasUp[result.URL] = result.Up
+		}
+
+		if *watchInterval == 0 {
+			for _, result := range results {
+				if !result.Up {
+					return errDown
+				}
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done(): // Ctrl-C
+			return nil
+		case <-time.After(*watchInterval): // the next round
 		}
 	}
-	for _, result := range results {
-		if !result.Up {
-			return errDown
-		}
-	}
-	return nil
 }
 
 // checkAll checks every target, at most workerCount at a time, and
