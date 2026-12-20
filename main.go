@@ -17,12 +17,18 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/mteq-pro/reach/check"
+	"github.com/mteq-pro/reach/report"
 )
+
+// Reporter prints one result. It's declared here, where it's used, and
+// the report package has two: Text for people, JSON for other programs.
+type Reporter interface {
+	Report(check.Result) error
+}
 
 // errDown means the checks ran and at least one service is down.
 var errDown = errors.New("a service is down")
@@ -65,9 +71,9 @@ func run(ctx context.Context, arguments []string, output io.Writer) error {
 		targets = append(targets, target)
 	}
 
-	var reporter Reporter = TextReporter{output}
+	var reporter Reporter = report.Text{Output: output}
 	if *asJSON {
-		reporter = JSONReporter{output}
+		reporter = report.JSON{Output: output}
 	}
 	// The steps of every check, in order. A new kind of step is one
 	// more type in this list.
@@ -109,27 +115,4 @@ func run(ctx context.Context, arguments []string, output io.Writer) error {
 		case <-time.After(*watchInterval): // the next round
 		}
 	}
-}
-
-// checkAll checks every target, at most workerCount at a time, and
-// returns the results in the order of the targets.
-func checkAll(ctx context.Context, checker check.Checker, targets []*url.URL, workerCount int, timeout time.Duration) []check.Result {
-	results := make([]check.Result, len(targets))
-	jobs := make(chan int) // the index of each target, to the next free worker
-	var workers sync.WaitGroup
-	for range min(workerCount, len(targets)) {
-		workers.Go(func() {
-			for index := range jobs {
-				checkCtx, cancel := context.WithTimeout(ctx, timeout)
-				results[index] = checker.Check(checkCtx, targets[index]) // no other worker writes this slot
-				cancel()
-			}
-		})
-	}
-	for index := range targets {
-		jobs <- index // waits until a worker is free to take it
-	}
-	close(jobs) // no more work: each worker's loop ends
-	workers.Wait()
-	return results
 }
