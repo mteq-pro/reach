@@ -14,13 +14,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/mteq-pro/reach/check"
 )
 
 // errDown means the checks ran and at least one service is down.
@@ -68,18 +69,13 @@ func run(ctx context.Context, arguments []string, output io.Writer) error {
 	if *asJSON {
 		reporter = JSONReporter{output}
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DisableKeepAlives = true // a new connection each time, so every step is measured
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse // check this URL, not the page it redirects to
-		},
-	}
+	// The steps of every check, in order. A new kind of step is one
+	// more type in this list.
+	checker := check.NewChecker(check.DNSLookup{}, check.TCPConnect{}, check.TLSHandshake{}, check.HTTPRequest{})
 
 	wasUp := map[string]bool{} // each URL's state in the last round
 	for {
-		results := checkAll(ctx, client, targets, *workerCount, *timeout)
+		results := checkAll(ctx, checker, targets, *workerCount, *timeout)
 		if ctx.Err() != nil { // Ctrl-C during the round
 			if *watchInterval > 0 {
 				return nil // that's how -watch ends
@@ -117,15 +113,15 @@ func run(ctx context.Context, arguments []string, output io.Writer) error {
 
 // checkAll checks every target, at most workerCount at a time, and
 // returns the results in the order of the targets.
-func checkAll(ctx context.Context, client *http.Client, targets []*url.URL, workerCount int, timeout time.Duration) []Result {
-	results := make([]Result, len(targets))
+func checkAll(ctx context.Context, checker check.Checker, targets []*url.URL, workerCount int, timeout time.Duration) []check.Result {
+	results := make([]check.Result, len(targets))
 	jobs := make(chan int) // the index of each target, to the next free worker
 	var workers sync.WaitGroup
 	for range min(workerCount, len(targets)) {
 		workers.Go(func() {
 			for index := range jobs {
 				checkCtx, cancel := context.WithTimeout(ctx, timeout)
-				results[index] = Check(checkCtx, client, targets[index]) // no other worker writes this slot
+				results[index] = checker.Check(checkCtx, targets[index]) // no other worker writes this slot
 				cancel()
 			}
 		})

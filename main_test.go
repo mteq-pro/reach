@@ -28,7 +28,7 @@ func TestRun(t *testing.T) {
 		t.Fatalf("run returned %v, want errDown", err)
 	}
 	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], `"up":true`) || !strings.Contains(lines[1], `"failed":"tcp"`) {
+	if len(lines) != 2 || !strings.Contains(lines[0], `"up":true`) || !strings.Contains(lines[1], `"failed_step":"tcp"`) {
 		t.Errorf("unexpected output:\n%s", output.String())
 	}
 }
