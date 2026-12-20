@@ -1,7 +1,7 @@
 // Command reach tells whether web services answer, and times the
 // four steps of each request: DNS, TCP, TLS and HTTP.
 //
-//	reach [-timeout 5s] [-json] url...
+//	reach [-timeout 5s] [-workers 8] [-json] url...
 //
 // It exits with 0 when every service is up, 1 when one is down, and
 // 2 on a usage error or when stopped early.
@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -44,12 +45,13 @@ func main() {
 func run(ctx context.Context, arguments []string, output io.Writer) error {
 	flags := flag.NewFlagSet("reach", flag.ContinueOnError)
 	timeout := flags.Duration("timeout", 5*time.Second, "time limit for each check")
+	workerCount := flags.Int("workers", 8, "checks running at the same time")
 	asJSON := flags.Bool("json", false, "print JSON lines")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
-	if flags.NArg() == 0 {
-		return errors.New("usage: reach [-timeout 5s] [-json] url...")
+	if flags.NArg() == 0 || *workerCount < 1 {
+		return errors.New("usage: reach [-timeout 5s] [-workers 8] [-json] url...")
 	}
 	var targets []*url.URL
 	for _, argument := range flags.Args() {
@@ -73,23 +75,42 @@ func run(ctx context.Context, arguments []string, output io.Writer) error {
 		},
 	}
 
-	anyDown := false
-	for _, target := range targets {
-		checkCtx, cancel := context.WithTimeout(ctx, *timeout)
-		result := Check(checkCtx, client, target)
-		cancel()
-		if ctx.Err() != nil { // Ctrl-C during the check
-			return ctx.Err()
-		}
+	results := checkAll(ctx, client, targets, *workerCount, *timeout)
+	if ctx.Err() != nil { // Ctrl-C during the round
+		return ctx.Err()
+	}
+	for _, result := range results {
 		if err := reporter.Report(result); err != nil {
 			return err
 		}
+	}
+	for _, result := range results {
 		if !result.Up {
-			anyDown = true
+			return errDown
 		}
 	}
-	if anyDown {
-		return errDown
-	}
 	return nil
+}
+
+// checkAll checks every target, at most workerCount at a time, and
+// returns the results in the order of the targets.
+func checkAll(ctx context.Context, client *http.Client, targets []*url.URL, workerCount int, timeout time.Duration) []Result {
+	results := make([]Result, len(targets))
+	jobs := make(chan int) // the index of each target, to the next free worker
+	var workers sync.WaitGroup
+	for range min(workerCount, len(targets)) {
+		workers.Go(func() {
+			for index := range jobs {
+				checkCtx, cancel := context.WithTimeout(ctx, timeout)
+				results[index] = Check(checkCtx, client, targets[index]) // no other worker writes this slot
+				cancel()
+			}
+		})
+	}
+	for index := range targets {
+		jobs <- index // waits until a worker is free to take it
+	}
+	close(jobs) // no more work: each worker's loop ends
+	workers.Wait()
+	return results
 }
