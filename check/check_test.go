@@ -3,26 +3,15 @@ package check
 import (
 	"context"
 	"crypto/x509"
-	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
-
-// fakeStep does no work: it returns err, or skips when not needed.
-type fakeStep struct {
-	name   string
-	needed bool
-	err    error
-}
-
-func (step fakeStep) Name() string                        { return step.name }
-func (step fakeStep) Needed(*Attempt) bool                { return step.needed }
-func (step fakeStep) Run(context.Context, *Attempt) error { return step.err }
 
 // stepNames lists the steps a result has timings for.
 func stepNames(result Result) []string {
@@ -33,41 +22,9 @@ func stepNames(result Result) []string {
 	return names
 }
 
-func TestChecker(t *testing.T) {
-	refused := errors.New("refused")
-	tests := []struct {
-		name       string
-		steps      []Step
-		wantUp     bool
-		wantRan    []string
-		wantFailed string
-	}{
-		{"every step passes",
-			[]Step{fakeStep{"a", true, nil}, fakeStep{"b", true, nil}},
-			true, []string{"a", "b"}, ""},
-		{"stops at the first failure",
-			[]Step{fakeStep{"a", true, nil}, fakeStep{"b", true, refused}, fakeStep{"c", true, nil}},
-			false, []string{"a", "b"}, "b"},
-		{"skips a step that isn't needed",
-			[]Step{fakeStep{"a", true, nil}, fakeStep{"b", false, refused}, fakeStep{"c", true, nil}},
-			true, []string{"a", "c"}, ""},
-		{"no step: not up", nil, false, nil, ""},
-	}
-	target, _ := url.Parse("https://example.com")
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			result := NewChecker(test.steps...).Check(t.Context(), target)
-			if result.Up != test.wantUp || result.FailedStep != test.wantFailed || !slices.Equal(stepNames(result), test.wantRan) {
-				t.Errorf("got up %v, ran %v, failed %q; want up %v, ran %v, failed %q",
-					result.Up, stepNames(result), result.FailedStep, test.wantUp, test.wantRan, test.wantFailed)
-			}
-		})
-	}
-}
-
-// TestSteps runs the four real steps against servers started by the
-// test, on 127.0.0.1, so DNSLookup is never needed.
-func TestSteps(t *testing.T) {
+// TestCheck checks servers started by the test, on this machine, and
+// expects each failure in the step where it happens.
+func TestCheck(t *testing.T) {
 	healthy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer healthy.Close()
 	secure := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
@@ -94,25 +51,33 @@ func TestSteps(t *testing.T) {
 	refused := "http://" + listener.Addr().String()
 	listener.Close()
 
+	// "localhost" needs a DNS step, answered from the hosts file, so
+	// the test needs no network.
+	byName := strings.Replace(healthy.URL, "127.0.0.1", "localhost", 1)
+
 	// Trust the certificate of the test's TLS server, and only that one.
 	trusted := x509.NewCertPool()
 	trusted.AddCert(secure.Certificate())
-	checker := NewChecker(DNSLookup{}, TCPConnect{}, TLSHandshake{TrustedCertificates: trusted}, HTTPRequest{})
+	checker := Checker{TrustedCertificates: trusted}
 
 	tests := []struct {
 		name       string
+		checker    Checker
 		url        string
 		wantUp     bool
 		wantRan    []string
 		wantFailed string
 		wantReason string
 	}{
-		{"up", healthy.URL, true, []string{"tcp", "http"}, "", ""},
-		{"up over TLS", secure.URL, true, []string{"tcp", "tls", "http"}, "", ""},
-		{"server error", failing.URL, false, []string{"tcp", "http"}, "http", "500 Internal Server Error"},
-		{"early hints, then an error", hinting.URL, false, []string{"tcp", "http"}, "http", "500 Internal Server Error"},
-		{"silent server", silent.URL, false, []string{"tcp", "http"}, "http", "timed out"},
-		{"connection refused", refused, false, []string{"tcp"}, "tcp", "connect: connection refused"},
+		{"up", checker, healthy.URL, true, []string{"tcp", "http"}, "", ""},
+		{"up by name", checker, byName, true, []string{"dns", "tcp", "http"}, "", ""},
+		{"up over TLS", checker, secure.URL, true, []string{"tcp", "tls", "http"}, "", ""},
+		{"untrusted certificate", Checker{TrustedCertificates: x509.NewCertPool()}, secure.URL, false,
+			[]string{"tcp", "tls"}, "tls", "x509: certificate signed by unknown authority"},
+		{"server error", checker, failing.URL, false, []string{"tcp", "http"}, "http", "500 Internal Server Error"},
+		{"early hints, then an error", checker, hinting.URL, false, []string{"tcp", "http"}, "http", "500 Internal Server Error"},
+		{"silent server", checker, silent.URL, false, []string{"tcp", "http"}, "http", "timed out"},
+		{"connection refused", checker, refused, false, []string{"tcp"}, "tcp", "connect: connection refused"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -120,9 +85,11 @@ func TestSteps(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			// Long enough for a TLS handshake on a busy machine, short
+			// enough to keep the silent server's case quick.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			result := checker.Check(ctx, target)
+			result := test.checker.Check(ctx, target)
 			if result.Up != test.wantUp || result.FailedStep != test.wantFailed || !slices.Equal(stepNames(result), test.wantRan) {
 				t.Errorf("got up %v, ran %v, failed %q (%s); want up %v, ran %v, failed %q",
 					result.Up, stepNames(result), result.FailedStep, result.Reason, test.wantUp, test.wantRan, test.wantFailed)
@@ -134,26 +101,25 @@ func TestSteps(t *testing.T) {
 	}
 }
 
-// TestWrongOrder runs steps without the ones they depend on: each
-// must fail with a reason, never crash the program.
-func TestWrongOrder(t *testing.T) {
-	tests := []struct {
-		name       string
-		steps      []Step
-		wantFailed string
-		wantReason string
-	}{
-		{"no lookup before TCPConnect", []Step{TCPConnect{}, HTTPRequest{}}, "tcp", "no address to connect to"},
-		{"no connection before TLSHandshake", []Step{TLSHandshake{}, HTTPRequest{}}, "tls", "no connection to use"},
-		{"no connection before HTTPRequest", []Step{HTTPRequest{}}, "http", "no connection to use"},
+// TestRedirectIsAnAnswer checks that a redirect counts as up and isn't
+// followed: a check measures one request.
+func TestRedirectIsAnAnswer(t *testing.T) {
+	moved := httptest.NewServer(http.RedirectHandler("http://example.invalid/", http.StatusMovedPermanently))
+	defer moved.Close()
+	target, _ := url.Parse(moved.URL)
+	result := Checker{}.Check(t.Context(), target)
+	if !result.Up || result.StatusCode != http.StatusMovedPermanently {
+		t.Errorf("got up %v, status %d (%s), want up with 301", result.Up, result.StatusCode, result.Reason)
 	}
-	target, _ := url.Parse("https://example.invalid")
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			result := NewChecker(test.steps...).Check(t.Context(), target)
-			if result.FailedStep != test.wantFailed || result.Reason != test.wantReason {
-				t.Errorf("failed %q (%s), want %q (%s)", result.FailedStep, result.Reason, test.wantFailed, test.wantReason)
-			}
-		})
+}
+
+// TestPasswordHidden checks that a URL's password never reaches the
+// result, which gets printed.
+func TestPasswordHidden(t *testing.T) {
+	healthy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer healthy.Close()
+	target, _ := url.Parse(strings.Replace(healthy.URL, "http://", "http://admin:secret@", 1))
+	if result := (Checker{}).Check(t.Context(), target); strings.Contains(result.URL, "secret") {
+		t.Errorf("the result shows the password: %s", result.URL)
 	}
 }

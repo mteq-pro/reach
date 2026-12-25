@@ -6,10 +6,10 @@ import (
 	"strings"
 )
 
-// ParseTarget turns a command-line argument into the URL to check:
+// parseTarget turns a command-line argument into the URL to check:
 // "example.com" becomes "https://example.com". Only http and https
-// URLs with a host are accepted.
-func ParseTarget(argument string) (*url.URL, error) {
+// URLs with a host and no password are accepted.
+func parseTarget(argument string) (*url.URL, error) {
 	if !strings.Contains(argument, "://") {
 		argument = "https://" + argument
 	}
@@ -22,6 +22,11 @@ func ParseTarget(argument string) (*url.URL, error) {
 	}
 	if target.Hostname() == "" {
 		return nil, fmt.Errorf("%s: no host", argument)
+	}
+	if target.User != nil {
+		// Other users of the machine can read a command line, and the
+		// client would send the password with every check.
+		return nil, fmt.Errorf("%s: no user or password in the URL", target.Redacted())
 	}
 	return target, nil
 }

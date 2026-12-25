@@ -1,39 +1,25 @@
-// Package check tells whether a web service answers, one step at a
-// time. A Checker runs the steps it's given, in order, and times each
-// one. It knows none of them, so a new kind of step is a new type,
-// and Checker doesn't change.
+// Package check tells whether a web service answers, and times the
+// four steps of the request: DNS, TCP, TLS and HTTP. The request is an
+// ordinary one from Go's HTTP client, which dials, negotiates and
+// reads the way any Go program would. The package only watches it,
+// through net/http/httptrace, and names the step where it broke.
 package check
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
-	"net/netip"
+	"net/http"
+	"net/http/httptrace"
 	"net/url"
-	"slices"
 	"time"
 )
 
-// A Step is one stage of a check, such as the DNS lookup or the TLS
-// handshake. It reads what the earlier steps left in the attempt and
-// adds its own part.
-type Step interface {
-	Name() string                                    // "dns", as printed in the results
-	Needed(attempt *Attempt) bool                    // false when this target skips the step
-	Run(ctx context.Context, attempt *Attempt) error // does the step, or says why it failed
-}
-
-// Attempt is what the steps of one check share.
-type Attempt struct {
-	Target     *url.URL
-	Addresses  []netip.Addr // the server's addresses, found by DNSLookup
-	Connection net.Conn     // opened by TCPConnect, encrypted by TLSHandshake
-	StatusCode int          // the status of the answer, read by HTTPRequest
-}
-
 // Result is what one check found.
 type Result struct {
-	URL        string
+	URL        string // with any password in it hidden
 	CheckedAt  time.Time
 	Up         bool
 	StatusCode int      // 0 if no answer came
@@ -48,58 +34,86 @@ type Timing struct {
 	Took     time.Duration
 }
 
-// Checker runs the same steps on every target it checks.
+// Checker checks web services. Its zero value is ready to use and
+// trusts the system's certificates.
 type Checker struct {
-	steps []Step // unexported: only NewChecker sets the list
+	TrustedCertificates *x509.CertPool // only for tests and private servers: nil means the system's
 }
 
-// NewChecker returns a Checker that runs steps in the order given. It
-// keeps a copy, so the caller can't change the list afterwards.
-func NewChecker(steps ...Step) Checker {
-	return Checker{steps: slices.Clone(steps)}
-}
-
-// Check runs the needed steps on target, in order, until one fails.
-// It never returns an error: a service that's down is a result like
-// any other, with the step that failed. ctx carries the time limit
-// and the cancellation, and every step obeys it.
+// Check sends one GET to target and times its steps. It never returns
+// an error: a service that's down is a result like any other, with
+// the step that failed. ctx carries the time limit and the
+// cancellation.
 func (checker Checker) Check(ctx context.Context, target *url.URL) Result {
-	result := Result{URL: target.String(), CheckedAt: time.Now()}
-	attempt := &Attempt{Target: target}
-	defer attempt.close()
-
-	for _, step := range checker.steps {
-		if !step.Needed(attempt) {
-			continue
-		}
-		startedAt := time.Now()
-		err := step.Run(ctx, attempt)
-		result.Timings = append(result.Timings, Timing{StepName: step.Name(), Took: time.Since(startedAt)})
-		if err != nil {
-			if ctx.Err() != nil {
-				err = ctx.Err() // the deadline or Ctrl-C stopped the step: say that, not how it broke
-			}
-			result.FailedStep, result.Reason = step.Name(), reason(err)
-			break
-		}
+	checkedAt := time.Now()
+	clock := newStepClock()
+	statusCode, err := checker.send(httptrace.WithClientTrace(ctx, clock.trace()), target)
+	result := Result{
+		URL:        target.Redacted(),
+		CheckedAt:  checkedAt,
+		Up:         err == nil,
+		StatusCode: statusCode,
+		Timings:    clock.timings(),
 	}
-	result.StatusCode = attempt.StatusCode
-	result.Up = len(result.Timings) > 0 && result.FailedStep == "" // a Checker with no steps proves nothing
+	if err != nil {
+		result.FailedStep, result.Reason = clock.failedStep(), reason(ctx, err)
+	}
 	return result
 }
 
-// close closes the connection the steps opened, if they opened one.
-func (attempt *Attempt) close() {
-	if attempt.Connection != nil {
-		attempt.Connection.Close()
+// client returns a new HTTP client for one check. Keep-alive is off,
+// so no check reuses another's connection and every step runs and is
+// timed. A shared transport would then have nothing to reuse, and one
+// per check costs a few allocations next to a network round trip.
+func (checker Checker) client() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			ForceAttemptHTTP2: true, // a custom TLS configuration turns HTTP/2 off unless asked for
+			TLSClientConfig:   &tls.Config{RootCAs: checker.TrustedCertificates},
+			// No Proxy: the check measures the way to the service, not to a proxy.
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse // a redirect is an answer: don't follow it
+		},
 	}
 }
 
-// reason shortens an error to what a person needs to read. Errors
-// that only one step can meet are shortened by that step.
-func reason(err error) string {
+// send makes the request and returns the status of the answer. A 5xx
+// status is an error, because the server answered that it's broken. A
+// 404 or a redirect isn't: the server answered.
+func (checker Checker) send(ctx context.Context, target *url.URL) (int, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return 0, err
+	}
+	response, err := checker.client().Do(request)
+	if err != nil {
+		return 0, err
+	}
+	response.Body.Close() // the status is enough: the body is never read
+	if response.StatusCode >= 500 {
+		return response.StatusCode, errors.New(response.Status)
+	}
+	return response.StatusCode, nil
+}
+
+// reason shortens an error to what a person needs to read.
+func reason(ctx context.Context, err error) string {
+	if ctx.Err() != nil {
+		err = ctx.Err() // the deadline or Ctrl-C stopped the check: say that, not how it broke
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "timed out"
+	}
+	if urlError, found := errors.AsType[*url.Error](err); found {
+		err = urlError.Err // drop the `Get "https://...":` the client puts in front
+	}
+	if dnsError, found := errors.AsType[*net.DNSError](err); found {
+		return dnsError.Err // "no such host"
+	}
+	if certificateError, found := errors.AsType[*tls.CertificateVerificationError](err); found {
+		return certificateError.Err.Error() // "x509: certificate has expired or is not yet valid: ..."
 	}
 	if networkError, found := errors.AsType[*net.OpError](err); found {
 		return networkError.Err.Error() // "connect: connection refused", "read: connection reset by peer"

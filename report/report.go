@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mteq-pro/reach/check"
 )
@@ -41,13 +42,25 @@ func describe(result check.Result) string {
 // JSON prints one JSON object per line.
 type JSON struct{ Output io.Writer }
 
+// jsonLine is what JSON prints: its tags are the format other programs
+// read.
+type jsonLine struct {
+	URL                string           `json:"url"`
+	CheckedAt          time.Time        `json:"checked_at"`
+	Up                 bool             `json:"up"`
+	StatusCode         int              `json:"status_code"`
+	MillisecondsByStep map[string]int64 `json:"ms"`
+	FailedStep         string           `json:"failed_step"`
+	Reason             string           `json:"reason"`
+}
+
 func (reporter JSON) Report(result check.Result) error {
-	millisecondsByStep := map[string]int64{}
-	for _, timing := range result.Timings {
-		millisecondsByStep[timing.StepName] = timing.Took.Milliseconds()
+	line := jsonLine{
+		URL: result.URL, CheckedAt: result.CheckedAt, Up: result.Up, StatusCode: result.StatusCode,
+		MillisecondsByStep: map[string]int64{}, FailedStep: result.FailedStep, Reason: result.Reason,
 	}
-	return json.NewEncoder(reporter.Output).Encode(map[string]any{
-		"url": result.URL, "checked_at": result.CheckedAt, "up": result.Up, "status_code": result.StatusCode,
-		"ms": millisecondsByStep, "failed_step": result.FailedStep, "reason": result.Reason,
-	})
+	for _, timing := range result.Timings {
+		line.MillisecondsByStep[timing.StepName] = timing.Took.Milliseconds()
+	}
+	return json.NewEncoder(reporter.Output).Encode(line)
 }

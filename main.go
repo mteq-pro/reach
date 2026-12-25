@@ -24,25 +24,31 @@ import (
 	"github.com/mteq-pro/reach/report"
 )
 
-// Reporter prints one result. It's declared here, where it's used, and
+// reporter prints one result. It's declared here, where it's used, and
 // the report package has two: Text for people, JSON for other programs.
-type Reporter interface {
+type reporter interface {
 	Report(check.Result) error
 }
 
 // errDown means the checks ran and at least one service is down.
 var errDown = errors.New("a service is down")
 
+// errUsage means the command line was wrong. The usage is already
+// printed.
+var errUsage = errors.New("usage error")
+
 // main only wires things together: the context, run, the exit code.
 func main() {
 	// Ctrl-C, or a stop from the system, cancels ctx, and with it
 	// every check that was given ctx.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := run(ctx, os.Args[1:], os.Stdout)
+	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	switch {
 	case errors.Is(err, errDown):
 		os.Exit(1)
+	case errors.Is(err, errUsage):
+		os.Exit(2)
 	case err != nil:
 		fmt.Fprintln(os.Stderr, "reach:", err)
 		os.Exit(2)
@@ -50,34 +56,41 @@ func main() {
 }
 
 // run is the whole program except exiting, so a test can call it.
-func run(ctx context.Context, arguments []string, output io.Writer) error {
+func run(ctx context.Context, arguments []string, output, errorOutput io.Writer) error {
 	flags := flag.NewFlagSet("reach", flag.ContinueOnError)
+	flags.SetOutput(errorOutput)
+	flags.Usage = func() {
+		fmt.Fprintln(errorOutput, "usage: reach [-timeout 5s] [-workers 8] [-watch 30s] [-json] url...")
+		flags.PrintDefaults()
+	}
 	timeout := flags.Duration("timeout", 5*time.Second, "time limit for each check")
 	workerCount := flags.Int("workers", 8, "checks running at the same time")
-	watchInterval := flags.Duration("watch", 0, "check again at this interval and print only changes")
+	watchInterval := flags.Duration("watch", 0, "check again this long after each round, and print only changes")
 	asJSON := flags.Bool("json", false, "print JSON lines")
 	if err := flags.Parse(arguments); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return nil // -h: the help is printed
+		}
+		return errUsage // the flag package printed what was wrong
 	}
-	if flags.NArg() == 0 || *workerCount < 1 || *timeout <= 0 {
-		return errors.New("usage: reach [-timeout 5s] [-workers 8] [-watch 30s] [-json] url...")
+	if flags.NArg() == 0 || *workerCount < 1 || *timeout <= 0 || *watchInterval < 0 {
+		flags.Usage()
+		return errUsage
 	}
 	var targets []*url.URL
 	for _, argument := range flags.Args() {
-		target, err := ParseTarget(argument)
+		target, err := parseTarget(argument)
 		if err != nil {
 			return err
 		}
 		targets = append(targets, target)
 	}
 
-	var reporter Reporter = report.Text{Output: output}
+	var printer reporter = report.Text{Output: output}
 	if *asJSON {
-		reporter = report.JSON{Output: output}
+		printer = report.JSON{Output: output}
 	}
-	// The steps of every check, in order. A new kind of step is one
-	// more type in this list.
-	checker := check.NewChecker(check.DNSLookup{}, check.TCPConnect{}, check.TLSHandshake{}, check.HTTPRequest{})
+	var checker check.Checker // the zero value trusts the system's certificates
 
 	wasUp := map[string]bool{} // each URL's state in the last round
 	for {
@@ -93,7 +106,7 @@ func run(ctx context.Context, arguments []string, output io.Writer) error {
 			toReport = changes(wasUp, results)
 		}
 		for _, result := range toReport {
-			if err := reporter.Report(result); err != nil {
+			if err := printer.Report(result); err != nil {
 				return err
 			}
 		}
